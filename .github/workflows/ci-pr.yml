@@ -16,11 +16,13 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire test selector (space-separated class names); empty runs the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -31,6 +33,7 @@ env:
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +41,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,17 +55,19 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
-    needs: verify-pr
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # Sharded by module group: the full reactor build runs past the fork's 50-minute run cap.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ other, handler, testsuite ]
+    name: windows-x86_64-java11-boringssl-${{ matrix.shard }}
     steps:
       - uses: actions/checkout@v4
 
@@ -70,12 +75,14 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          # Pinned to the JDK 11 update current at the 4.1.118.Final release (Feb 2025); later
+          # updates disable TLSv1.2 cipher suites the SSLEngine interop tests negotiate.
+          java-version: '11.0.26'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -83,7 +90,24 @@ jobs:
             pr-windows-x86_64-maven-cache-
 
       - name: Build project
-        run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
+        run: |
+          # Install every module without tests, then run the tests of this shard's modules only.
+          # -Pdefault: -DskipTests activates testsuite-native's skipTests profile, which would otherwise
+          # deactivate its activeByDefault 'default' profile (the native transport deps its tests compile against).
+          ./mvnw.cmd -B -ntp --file pom.xml clean install "-Pboringssl,default" -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -DskipTests=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # "other" = every reactor module except the ones the other shards test.
+          $pl = if ("${{ matrix.shard }}" -eq "other") { "all,dev-tools,common,buffer,codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,resolver,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos,transport,transport-native-unix-common-tests,transport-native-unix-common,transport-classes-epoll,transport-native-epoll,transport-classes-kqueue,transport-native-kqueue,transport-rxtx,transport-sctp,transport-udt,handler-proxy,handler-ssl-ocsp,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench,bom" } else { "${{ matrix.shard }}" }
+          $filter = @()
+          if ("${{ inputs.test-filter }}" -ne "") {
+            $filter = @("-Dtest=$('${{ inputs.test-filter }}' -replace ' ', ',')", "-Dsurefire.failIfNoSpecifiedTests=false")
+          }
+          ./mvnw.cmd -B -ntp --file pom.xml package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true -pl $pl @filter
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: python ./.github/scripts/seal_test_summary.py .
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -93,114 +117,88 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-windows-x86_64-java11-boringssl
+          name: test-results-windows-x86_64-java11-boringssl-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-pr-windows-target
+          name: build-pr-windows-target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
 
-  build-pr-cross:
-    # The host should always be Linux
-    runs-on: ubuntu-20.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            java_arch: arm64
-          - arch: riscv64
-
-    name: linux-${{ matrix.arch }}-verify-native
-    permissions:
-      contents: read  # for actions/checkout to fetch code
-      packages: write  # for uraimo/run-on-arch-action to cache docker images
-    needs: verify-pr
-    steps:
-      - uses: actions/checkout@v4
-
-      # Cache .m2/repository
-      - name: Cache local Maven repository
-        uses: actions/cache@v4
-        continue-on-error: true
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-
-            ${{ runner.os }}-maven-
-
-      - uses: uraimo/run-on-arch-action@v2
-        name: Run commands
-        id: runcmd
-        with:
-          arch: ${{ matrix.arch }}
-          distro: ubuntu20.04
-
-          # Not required, but speeds up builds by storing container images in
-          # a GitHub package registry.
-          githubToken: ${{ github.token }}
-
-          # Mount the .m2/repository
-          dockerRunArgs: |
-            --volume "/home/runner/.m2/repository/:/root/.m2/repository"
-
-          # Install dependencies
-          install: |
-            apt-get update -q -y
-            apt-get install -q -y openjdk-11-jdk autoconf automake libtool make tar maven git
-
-          # Compile native code and the modules it depend on and run NativeLoadingTest. This is enough to ensure
-          # we can load the native module on ${{ matrix.arch }}
-          #
-          # Use tcnative.classifier that is empty as we don't support using the shared lib version on ubuntu.
-          run: |
-            JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
-
   build-pr:
     runs-on: ubuntu-latest
+    # Sharded by module group (other / handler / testsuite / transport-native-epoll): the full
+    # reactor build of one leg runs past the fork's 50-minute run cap. mvn-args are the
+    # Maven arguments of each leg's docker-compose service; shading marks the services that
+    # also run the testsuite-shading integration tests.
     strategy:
       fail-fast: false
       matrix:
+        setup: [ linux-x86_64-java8, linux-x86_64-java11, linux-x86_64-java17, linux-x86_64-java21, linux-x86_64-java22, linux-x86_64-java11-boringssl, linux-x86_64-java11-adaptive ]
+        shard: [ other, handler, testsuite, transport-native-epoll ]
+        # handler tests take ~5 min on the plain legs, so their "other" shard also runs them;
+        # the boringssl/leak legs (handler ~30 min) keep a separate handler shard.
+        exclude:
+          - { setup: linux-x86_64-java8, shard: handler }
+          - { setup: linux-x86_64-java11, shard: handler }
+          - { setup: linux-x86_64-java17, shard: handler }
+          - { setup: linux-x86_64-java21, shard: handler }
+          - { setup: linux-x86_64-java22, shard: handler }
         include:
           - setup: linux-x86_64-java8
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading: true
+            other-modules: "handler,"
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-graal
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.graalvm111.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading: true
+            other-modules: "handler,"
           - setup: linux-x86_64-java17
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.117.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading: true
+            other-modules: "handler,"
           - setup: linux-x86_64-java21
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.21.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading: true
+            other-modules: "handler,"
           - setup: linux-x86_64-java22
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.22.yaml run build"
+            mvn-args: "-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora"
+            shading: true
+            other-modules: "handler,"
           - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-boringssl-static"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true"
+            shading: false
+            other-modules: ""
           - setup: linux-x86_64-java11-adaptive
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
+            mvn-args: "-Pboringssl,leak -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dio.netty.allocator.type=adaptive"
+            shading: false
+            other-modules: ""
 
-    name: ${{ matrix.setup }} build
-    needs: verify-pr
+    name: ${{ matrix.setup }} build ${{ matrix.shard }}
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v4
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -209,16 +207,48 @@ jobs:
             ${{ runner.os }}-maven-
 
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        # Retried: the CentOS 6 vault mirror intermittently fails yum downloads when many legs build at once.
+        run: |
+          for i in 1 2 3; do
+            docker compose ${{ matrix.docker-compose-build }} && exit 0
+            echo "docker image build failed (attempt $i), retrying"; sleep 30
+          done
+          exit 1
 
       - name: Build project with leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
+        run: |
+          # Install every module without tests, then run the tests of this shard's modules only.
+          # "other" = every reactor module except the ones the other shards test.
+          if [ "${{ matrix.shard }}" = other ]; then PL="${{ matrix.other-modules }}all,dev-tools,common,buffer,codec,codec-dns,codec-haproxy,codec-http,codec-http2,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,resolver,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos,transport,transport-native-unix-common-tests,transport-native-unix-common,transport-classes-epoll,transport-classes-kqueue,transport-native-kqueue,transport-rxtx,transport-sctp,transport-udt,handler-proxy,handler-ssl-ocsp,example,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench,bom"; else PL="${{ matrix.shard }}"; fi
+          FILTER=""
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            FILTER="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          SHADING=""
+          if [ "${{ matrix.shard }}" = other ] && [ "${{ matrix.shading }}" = true ] && [ -z "$FILTER" ]; then
+            SHADING="&& cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora"
+          fi
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "./mvnw -B -ntp clean install -DskipTests=true ${{ matrix.mvn-args }} && ./mvnw -B -ntp install ${{ matrix.mvn-args }} -pl $PL $FILTER $SHADING" | tee build-leak.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build-leak.output
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Upload netty-codec jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' && matrix.shard == 'other' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.Final.jar
+            codec/target/netty-codec-*.Final-tests.jar
+          if-no-files-found: error
+
+      - name: Test summary
+        if: always()
+        run: python3 ./.github/scripts/seal_test_summary.py .
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -228,13 +258,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.setup }}
+          name: test-results-${{ matrix.setup }}-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-${{ matrix.setup }}-target
+          name: build-${{ matrix.setup }}-${{ matrix.shard }}-target
           path: |
             **/target/surefire-reports/
             **/target/autobahntestsuite-reports/

@@ -40,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class OcspServerCertificateValidatorTest {
 
     @Test
+    @org.junit.jupiter.api.Disabled("Live network test: the current netty.io certificate carries no OCSP responder URL, so OcspClient fails with 'Unable to find OCSP responder URL in Certificate'")
     void connectUsingHttpAndValidateCertificateUsingOcspTest() throws Exception {
         final AtomicBoolean ocspStatus = new AtomicBoolean();
         EventLoopGroup eventLoopGroup = new NioEventLoopGroup();

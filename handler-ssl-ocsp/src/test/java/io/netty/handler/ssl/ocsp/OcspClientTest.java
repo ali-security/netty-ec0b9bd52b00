@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 class OcspClientTest {
 
     @Test
+    @org.junit.jupiter.api.Disabled("Live network test: the current netty.io certificate carries no OCSP responder URL, so OcspClient fails with 'Unable to find OCSP responder URL in Certificate'")
     void simpleOcspQueryTest() throws IOException, ExecutionException, InterruptedException {
         HttpsURLConnection httpsConnection = null;
         try {
